@@ -15,11 +15,13 @@ pub struct UdpPunchCandidate {
     pub feature_flag: Option<PeerFeatureFlag>,
     pub has_direct_connection: bool,
     pub has_recent_traffic: bool,
+    pub preview: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub struct UdpPunchTaskInfo {
     pub dst_peer_id: PeerId,
+    pub preview: bool,
     pub dst_nat_type: UdpNatType,
     pub my_nat_type: UdpNatType,
 }
@@ -65,7 +67,10 @@ where
             }
 
             let peer_nat_type = candidate.udp_nat_type.into();
-            if !my_nat_type.can_punch_hole_as_client(
+            let preview = policy.disable_sym_hole_punching
+                && candidate.preview
+                && super::preview::eligible(my_nat_type, peer_nat_type, my_peer_id, peer_id);
+            if !preview && !my_nat_type.can_punch_hole_as_client(
                 peer_nat_type,
                 my_peer_id,
                 peer_id,
@@ -76,6 +81,7 @@ where
 
             Some(UdpPunchTaskInfo {
                 dst_peer_id: peer_id,
+                preview,
                 dst_nat_type: peer_nat_type,
                 my_nat_type,
             })
@@ -95,6 +101,7 @@ mod tests {
             feature_flag: Some(PeerFeatureFlag::default()),
             has_direct_connection: false,
             has_recent_traffic: false,
+            preview: false,
         }
     }
 

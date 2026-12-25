@@ -226,6 +226,47 @@ where
     }
 
     #[tracing::instrument(skip(self))]
+    async fn chatlink_preview(self: Arc<Self>, item: UdpPunchTaskInfo) -> Result<(), Error> {
+        // Keep the stock low-volume cone check, then reuse EasyTier's normal
+        // transport admission, peer authentication and task cancellation.
+        if item.dst_nat_type.is_cone() {
+            let result = punch_cone_to_cone(self.runtime.clone(), self.signaling.clone(), item.dst_peer_id).await;
+            let result = self.map_client_result(item.dst_peer_id, result);
+            if self.handle_punch_result(result, None, None).await {
+                return Ok(());
+            }
+        }
+        let mut alternate = false;
+        loop {
+            let delay = super::preview::reserve();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if self.should_skip_blacklisted(item.dst_peer_id) { break; }
+            let Ok(_guard) = self.sym_punch_lock.try_lock() else { continue };
+            let mut trace = super::preview::Round::outbound(item.dst_peer_id);
+            trace.alternate = alternate;
+            let result = tokio::time::timeout(std::time::Duration::from_secs(15),
+                super::preview::attempt(self.runtime.clone(), self.signaling.clone(), item.dst_peer_id,
+                                        item.dst_nat_type, &mut trace)).await;
+            let Ok(Ok(Some(socket))) = result else {
+                if result.is_err() { trace.stage = "timeout"; }
+                alternate = trace.try_alternate_next();
+                if !matches!(result, Ok(Ok(None))) { eprintln!("CL_MESH_1:failed"); }
+                continue;
+            };
+            if self.handle_punch_result(Ok(Some(socket)), None, None).await {
+                trace.stage = "linked";
+                eprintln!("CL_MESH_1:linked");
+                break;
+            }
+            eprintln!("CL_MESH_1:handshake_failed");
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self))]
     async fn cone_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
 
@@ -439,6 +480,9 @@ where
             .peer_source
             .p2p_policy_flags()
             .disable_sym_hole_punching;
+        if disable_sym_hole_punching && item.preview && super::preview::enabled() {
+            return tokio::spawn(data.chatlink_preview(item));
+        }
         let punch_method = item
             .my_nat_type
             .get_punch_hole_method(item.dst_nat_type, disable_sym_hole_punching);
@@ -504,6 +548,9 @@ where
     }
 
     pub fn run_as_client(&self) {
+        if super::preview::enabled() {
+            eprintln!("CL_MESH_1:ready");
+        }
         self.client.start();
     }
 

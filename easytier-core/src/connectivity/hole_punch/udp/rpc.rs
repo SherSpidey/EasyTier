@@ -172,6 +172,9 @@ fn both_easy_symmetric_response_to_rpc(
 ///
 /// Implemented only by the sealed peer adapter in `super::peer_adapters`.
 pub trait UdpHolePunchRpcSource: Send + Sync + 'static {
+    fn preview_stub(&self, dst: PeerId)
+        -> Box<dyn crate::proto::peer_rpc::DirectConnectorRpc<Controller = BaseController> + Send + Sync + 'static>;
+
     fn local_peer_id(&self) -> PeerId;
 
     fn rpc_stub(
@@ -238,6 +241,21 @@ impl<P> UdpHolePunchSignaling for PeerRpcUdpHolePunchSignaling<P>
 where
     P: UdpHolePunchRpcSource,
 {
+    async fn preview_address(&self, dst: PeerId) -> Option<(Vec<std::net::Ipv4Addr>, i32)> {
+        let reply = self.rpc_source.preview_stub(dst)
+            .get_ip_list(cone_controller(), crate::proto::peer_rpc::GetIpListRequest {})
+            .await.ok()?;
+        if !reply.chatlink_udp_exits.is_empty() {
+            if reply.chatlink_udp_exits.len() > 8 { return None; }
+            let step = if reply.chatlink_udp_exits.len() == 1 { reply.chatlink_udp_step } else { 0 };
+            Some((reply.chatlink_udp_exits.into_iter().map(Into::into).collect(), step))
+        } else if let Some(ip) = reply.chatlink_udp_ipv4 {
+            Some((vec![ip.into()], reply.chatlink_udp_step))
+        } else {
+            reply.public_ipv4.map(|ip| (vec![ip.into()], 0))
+        }
+    }
+
     async fn select_punch_listener(
         &self,
         dst_peer_id: PeerId,

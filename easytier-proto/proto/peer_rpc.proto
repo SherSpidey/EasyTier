@@ -182,6 +182,9 @@ service PublicIpv6AddrRpc {
 message GetIpListRequest {}
 
 message GetIpListResponse {
+  common.Ipv4Addr chatlink_udp_ipv4 = 45101;
+  sint32 chatlink_udp_step = 45102;
+  repeated common.Ipv4Addr chatlink_udp_exits = 45103;
   common.Ipv4Addr public_ipv4 = 1;
   repeated common.Ipv4Addr interface_ipv4s = 2;
   common.Ipv6Addr public_ipv6 = 3;

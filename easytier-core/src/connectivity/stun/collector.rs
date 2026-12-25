@@ -1,5 +1,8 @@
 //! Per-instance STUN state and background detection lifecycle.
 
+#[path = "stun_refresh.rs"]
+mod stun_refresh;
+
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -54,6 +57,7 @@ impl Default for StunServerConfig {
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait StunInfoProvider: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
+    fn chatlink_udp_exits(&self) -> (Vec<Ipv4Addr>, i32) { Default::default() }
 
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
@@ -237,6 +241,15 @@ where
             return;
         }
 
+        let udp = self.udp_nat_test_result.clone();
+        let tcp = self.tcp_nat_test_result.clone();
+        let v6 = self.public_ipv6.clone();
+        let changes = stun_refresh::Network::listen(self.redetect_notify.clone(), move || {
+            *udp.write().unwrap() = None;
+            *tcp.write().unwrap() = None;
+            *v6.write().unwrap() = None;
+        });
+
         let runtime = self.runtime.clone();
         let dns = self.dns.clone();
         let socket_context = self.udp_socket_context.clone();
@@ -244,8 +257,10 @@ where
         let udp_nat_test_result = self.udp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let network = changes.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let (epoch, redetect) = network.begin(&redetect_notify);
                 let servers = sampled_servers(&stun_servers.read().unwrap());
                 let detector = UdpNatTypeDetector::new(
                     runtime.clone(),
@@ -276,6 +291,7 @@ where
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
+                    let Some(_current) = network.current(epoch) else { continue };
                     *nat_test_time.write().unwrap() = unix_timestamp();
                     let completed_extra_test = result.extra_bind_test.is_some();
                     *udp_nat_test_result.write().unwrap() = Some(result);
@@ -287,7 +303,7 @@ where
                 }
 
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = redetect => {}
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -300,8 +316,10 @@ where
         let tcp_nat_test_result = self.tcp_nat_test_result.clone();
         let nat_test_time = self.nat_test_result_time.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let network = changes.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let (epoch, redetect) = network.begin(&redetect_notify);
                 let servers = sampled_servers(&tcp_stun_servers.read().unwrap());
                 let detector = TcpNatTypeDetector::new(
                     runtime.clone(),
@@ -315,6 +333,7 @@ where
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
+                    let Some(_current) = network.current(epoch) else { continue };
                     *nat_test_time.write().unwrap() = unix_timestamp();
                     let nat_type = result.nat_type();
                     *tcp_nat_test_result.write().unwrap() = Some(result);
@@ -324,7 +343,7 @@ where
                 }
 
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = redetect => {}
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -336,8 +355,10 @@ where
         let stun_servers_v6 = self.stun_servers_v6.clone();
         let public_ipv6 = self.public_ipv6.clone();
         let redetect_notify = self.redetect_notify.clone();
+        let network = changes.clone();
         self.tasks.lock().unwrap().spawn(async move {
             loop {
+                let (epoch, redetect) = network.begin(&redetect_notify);
                 let servers = stun_servers_v6.read().unwrap().clone();
                 if let Some(ip) = Self::get_public_ipv6(
                     runtime.clone(),
@@ -347,6 +368,7 @@ where
                 )
                 .await
                 {
+                    let Some(_current) = network.current(epoch) else { continue };
                     *public_ipv6.write().unwrap() = Some(ip);
                 }
 
@@ -356,7 +378,7 @@ where
                     360
                 };
                 tokio::select! {
-                    _ = redetect_notify.notified() => {}
+                    _ = redetect => {}
                     _ = crate::foundation::time::sleep(Duration::from_secs(sleep_sec)) => {}
                 }
             }
@@ -370,6 +392,21 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
+    fn chatlink_udp_exits(&self) -> (Vec<Ipv4Addr>, i32) {
+        let Ok(guard) = self.udp_nat_test_result.read() else { return Default::default() };
+        let Some(result) = guard.as_ref() else { return Default::default() };
+        // Preserve STUN server preference for older, single-address clients.
+        let exits = super::super::hole_punch::udp::preview::udp_exits(
+            result.stun_resps.iter().filter_map(|r| r.mapped_socket_addr)
+                .chain(result.extra_bind_test.as_ref().and_then(|r| r.mapped_socket_addr)),
+        );
+        let step = super::super::hole_punch::udp::preview::observed_step(
+            result.stun_resps.iter().filter_map(|r| r.mapped_socket_addr),
+            result.extra_bind_test.as_ref().and_then(|r| r.mapped_socket_addr),
+        );
+        (exits, step.unwrap_or_default())
+    }
+
     fn get_stun_info(&self) -> StunInfo {
         self.start_stun_routine();
         let udp_result = self.udp_nat_test_result.read().unwrap().clone();

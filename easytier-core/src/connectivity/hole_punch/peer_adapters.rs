@@ -53,6 +53,9 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                     return None;
                 };
                 Some(UdpPunchCandidate {
+                    preview: super::udp::preview::workspace_peer(
+                        &route, &PeerManagerCore::network_name(self), super::udp::preview::enabled(),
+                    ),
                     peer_id: route.peer_id,
                     udp_nat_type,
                     feature_flag: route.feature_flag,
@@ -77,6 +80,14 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
 }
 
 impl UdpHolePunchRpcSource for PeerManagerCore {
+    fn preview_stub(&self, dst: PeerId)
+        -> Box<dyn crate::proto::peer_rpc::DirectConnectorRpc<Controller = BaseController> + Send + Sync + 'static> {
+        PeerManagerCore::get_peer_rpc_mgr(self).rpc_client()
+            .scoped_client::<crate::proto::peer_rpc::DirectConnectorRpcClientFactory<BaseController>>(
+                PeerManagerCore::my_peer_id(self), dst, PeerManagerCore::network_name(self).to_owned(),
+            )
+    }
+
     fn local_peer_id(&self) -> PeerId {
         PeerManagerCore::my_peer_id(self)
     }
