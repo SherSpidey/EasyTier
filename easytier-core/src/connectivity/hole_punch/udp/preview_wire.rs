@@ -60,57 +60,11 @@ enum Mapping {
     Interleaved,
 }
 
-// Each listener has an independent STUN mapping. A new destination can
-// either retain that mapping or receive a different one. No handshake
-// result or selected candidate is passed to the simulated NAT.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum ListenerPool {
-    #[default]
-    Easy,
-    Irregular,
-    Full,
-    Sequential,
-    SplitExit,
-    BothKnown,
-    OnlyFirstKnown,
-    MultipleExits,
-    NearbyExits,
-    UnconfirmedExit,
-    PortRestricted,
-}
-
-impl ListenerPool {
-    fn nat(self) -> NatType {
-        if self == Self::Easy {
-            NatType::SymmetricEasyInc
-        } else if self == Self::PortRestricted {
-            NatType::PortRestricted
-        } else {
-            NatType::Symmetric
-        }
-    }
-
-    fn port(self, index: usize) -> u16 {
-        match self {
-            Self::Easy | Self::PortRestricted => BASE,
-            Self::Irregular
-            | Self::Full
-            | Self::SplitExit
-            | Self::BothKnown
-            | Self::OnlyFirstKnown
-            | Self::MultipleExits
-            | Self::UnconfirmedExit => [41715, 28332, 52212, 30161][index],
-            Self::Sequential | Self::NearbyExits => BASE + 3 * index as u16,
-        }
-    }
-}
-
+// The remote Wi-Fi peer has a single stable port-restricted listener.
 #[derive(Default)]
 struct Wire {
     mapping: Mapping,
-    pool: ListenerPool,
     listeners: usize,
-    step: u16,
     drop_first_pair: bool,
     dropped: [usize; 2],
     handshake: [usize; 2],
@@ -137,17 +91,7 @@ impl Wire {
             .filter(|(port, _)| *port == local)
             .count() as u16;
         let mapped = if local < CLIENT {
-            let observed = self.pool.port(usize::from(local - LISTENER));
-            let exit = if matches!(
-                self.pool,
-                ListenerPool::SplitExit | ListenerPool::BothKnown | ListenerPool::OnlyFirstKnown
-            ) && local == LISTENER
-            {
-                SECOND_EXIT
-            } else {
-                B
-            };
-            SocketAddr::from((exit, observed + count * self.step))
+            SocketAddr::from((B, BASE))
         } else if self.mapping == Mapping::Interleaved {
             // Allocations from the same pool with one intervening allocation
             // by another user. A second destination never uses the STUN port.
@@ -343,7 +287,7 @@ impl StunInfoProvider for Harness {
     fn get_stun_info(&self) -> StunInfo {
         StunInfo {
             public_ip: vec![B.to_string()],
-            udp_nat_type: self.0.lock().unwrap().pool.nat() as i32,
+            udp_nat_type: NatType::PortRestricted as i32,
             ..Default::default()
         }
     }
@@ -443,7 +387,15 @@ impl UdpHolePunchRpcSource for Source {
     }
 }
 
-struct Observed(Option<Ipv4Addr>, bool, i32, ListenerPool);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Report {
+    Legacy,
+    Single,
+    Multiple,
+    Unverified,
+    Missing,
+}
+struct Observed(Report);
 #[async_trait]
 impl DirectConnectorRpc for Observed {
     type Controller = BaseController;
@@ -453,35 +405,21 @@ impl DirectConnectorRpc for Observed {
         _: GetIpListRequest,
     ) -> crate::proto::rpc_types::error::Result<GetIpListResponse> {
         Ok(GetIpListResponse {
-            public_ipv4: if self.1 {
-                Some(A.into())
-            } else {
-                self.0.map(Into::into)
+            public_ipv4: match self.0 {
+                Report::Legacy => Some(B.into()),
+                Report::Missing => None,
+                _ => Some(A.into()),
             },
-            chatlink_udp_ipv4: if matches!(
-                self.3,
-                ListenerPool::MultipleExits
-                    | ListenerPool::NearbyExits
-                    | ListenerPool::UnconfirmedExit
-                    | ListenerPool::BothKnown
-                    | ListenerPool::OnlyFirstKnown
-            ) {
-                Some(SECOND_EXIT.into())
-            } else {
-                self.1.then_some(self.0).flatten().map(Into::into)
+            chatlink_udp_ipv4: match self.0 {
+                Report::Single => Some(B.into()),
+                Report::Multiple | Report::Unverified => Some(SECOND_EXIT.into()),
+                _ => None,
             },
-            chatlink_udp_exits: match self.3 {
-                ListenerPool::MultipleExits
-                | ListenerPool::BothKnown
-                | ListenerPool::NearbyExits => {
-                    vec![SECOND_EXIT.into(), B.into()]
-                }
-                ListenerPool::UnconfirmedExit | ListenerPool::OnlyFirstKnown => {
-                    vec![SECOND_EXIT.into(), A.into()]
-                }
+            chatlink_udp_exits: match self.0 {
+                Report::Multiple => vec![SECOND_EXIT.into(), B.into()],
+                Report::Unverified => vec![SECOND_EXIT.into(), A.into()],
                 _ => Vec::new(),
             },
-            chatlink_udp_step: self.2,
             ..Default::default()
         })
     }
@@ -494,45 +432,17 @@ impl DirectConnectorRpc for Observed {
     }
 }
 
-async fn exercise(step: u16, address: Option<Ipv4Addr>, mapping: Mapping) {
-    let expected = (address == Some(B) && matches!(step, 1 | 4) && mapping != Mapping::Remapped)
-        .then_some(BASE + step);
-    exercise_pair(ListenerPool::Easy, step, address, mapping, false, expected).await;
-}
-
-async fn exercise_pair(
-    pool: ListenerPool,
-    step: u16,
-    address: Option<Ipv4Addr>,
-    mapping: Mapping,
-    drop_first_pair: bool,
-    expected: Option<u16>,
-) {
-    exercise_round(
-        pool,
-        step,
-        address,
-        mapping,
-        drop_first_pair,
-        expected,
-        false,
-    )
-    .await;
-}
-
 async fn exercise_round(
-    pool: ListenerPool,
-    step: u16,
-    address: Option<Ipv4Addr>,
+    report: Report,
     mapping: Mapping,
     drop_first_pair: bool,
-    expected: Option<u16>,
+    succeeds: bool,
     alternate: bool,
 ) -> bool {
     let route: crate::proto::core_peer::peer::Route = RoutePeerInfo {
         peer_id: 2,
         hostname: Some("chatlink-0123456789abcdef".into()),
-        udp_nat_type: pool.nat() as i32,
+        udp_nat_type: NatType::PortRestricted as i32,
         ..Default::default()
     }
     .into();
@@ -551,15 +461,6 @@ async fn exercise_round(
         disable_sym_hole_punching: true,
         ..Default::default()
     };
-    if !matches!(pool, ListenerPool::Easy | ListenerPool::PortRestricted) {
-        let reverse = UdpPunchCandidate {
-            peer_id: 1,
-            ..candidate.clone()
-        };
-        let passive =
-            collect_udp_punch_tasks(2, NatType::Symmetric.into(), policy(), [reverse], |_| false);
-        assert!(passive.is_empty(), "higher peer ID must wait for RPC");
-    }
     let tasks =
         collect_udp_punch_tasks(1, NatType::Symmetric.into(), policy(), [candidate], |_| {
             false
@@ -567,9 +468,7 @@ async fn exercise_round(
     assert_eq!(tasks.len(), 1);
     assert!(tasks[0].preview);
     let wire = Arc::new(Mutex::new(Wire {
-        step,
         mapping,
-        pool,
         drop_first_pair,
         ..Default::default()
     }));
@@ -594,12 +493,7 @@ async fn exercise_round(
         rx: AsyncMutex::new(rx_b),
     });
     service.start().await;
-    let hint = if pool == ListenerPool::Easy && step == 4 {
-        4
-    } else {
-        0
-    };
-    let observed = Arc::new(Observed(address, mapping != Mapping::Preserved, hint, pool));
+    let observed = Arc::new(Observed(report));
     right.rpc_server().registry().register(
         DirectConnectorRpcServer::new(Arc::downgrade(&observed)),
         NETWORK,
@@ -613,96 +507,29 @@ async fn exercise_round(
     let signal = Arc::new(PeerRpcUdpHolePunchSignaling::new(Arc::new(Source(
         left.clone(),
     ))));
-    if pool == ListenerPool::Full {
-        // Fill the running server through its normal RPC. Reuse must be
-        // decided by the upstream pool, never by the test's NAT mapping.
-        for index in 0..MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS {
-            let selected = signal
-                .select_punch_listener(
-                    2,
-                    SelectPunchListener {
-                        force_new: true,
-                        prefer_port_mapping: false,
-                        transaction_id: None,
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                selected.listener_mapped_addr,
-                SocketAddr::from((B, pool.port(index)))
-            );
-        }
-    }
-    let mut trace = super::Round::outbound(tasks[0].dst_peer_id);
-    trace.alternate = alternate;
+    let mut retry = alternate;
     let result = timeout(
         Duration::from_secs(8),
-        attempt(
-            runtime,
-            signal,
-            tasks[0].dst_peer_id,
-            tasks[0].dst_nat_type,
-            &mut trace,
-        ),
+        attempt(runtime, signal, tasks[0].dst_peer_id, &mut retry),
     )
     .await
     .expect("bounded attempt")
     .unwrap();
     left.stop().await;
     right.stop().await;
-    if address != Some(B) {
-        assert_eq!(
-            trace.stage,
-            if address.is_none() {
-                "lookup"
-            } else {
-                "unverified"
-            }
-        );
-        assert_eq!(trace.tx, 0);
-        match pool {
-            ListenerPool::OnlyFirstKnown => assert_eq!(trace.pick, "drift"),
-            ListenerPool::UnconfirmedExit => assert_eq!(trace.pick, "missing"),
-            _ => (),
-        }
+    if matches!(report, Report::Missing | Report::Unverified) {
         assert!(result.is_none());
         service.stop().await;
         let state = wire.lock().unwrap();
         assert_eq!(state.sent, [0, 0]);
-        if address.is_none() {
-            assert_eq!(state.probes, 0);
-        }
-        return trace.try_alternate_next();
-    }
-    if pool == ListenerPool::SplitExit {
-        assert_eq!(trace.pick, "split");
-    }
-    if pool == ListenerPool::BothKnown {
-        assert_eq!((trace.remote, trace.pick), (2, "switched"));
-    }
-    if pool == ListenerPool::MultipleExits {
-        assert_eq!((trace.remote, trace.pick), (2, "multi"));
-    }
-    if pool == ListenerPool::NearbyExits {
-        assert_eq!(
-            (trace.remote, trace.pick),
-            (2, if alternate { "retained" } else { "step" })
-        );
-    }
-    assert_eq!(trace.rx, expected.is_some());
-    if expected.is_none() {
-        assert_eq!(trace.stage, "no_reply");
+        assert_eq!(state.probes, 0);
+        return retry;
     }
     let observed_socket = matches!(mapping, Mapping::Irregular | Mapping::Remapped)
         || mapping == Mapping::Interleaved && !alternate;
-    let listener_count = match pool {
-        ListenerPool::Easy | ListenerPool::PortRestricted => 1,
-        ListenerPool::Full => MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS,
-        _ => 2,
-    };
-    if let Some(port) = expected {
-        assert_eq!(trace.stage, "admit");
+    let listener_count = 1;
+    if succeeds {
+        let port = BASE;
         let (client, _) = result.expect("expected connected session").into_connected();
         let server = timeout(Duration::from_secs(1), incoming.recv())
             .await
@@ -751,8 +578,6 @@ async fn exercise_round(
                 .unwrap();
             assert_eq!(&buffer[..n], data);
         }
-        // The fixture accepts the session only after both payloads arrived.
-        trace.stage = "linked";
     } else {
         assert!(
             result.is_none(),
@@ -762,7 +587,6 @@ async fn exercise_round(
     }
     service.stop().await;
     let state = wire.lock().unwrap();
-    assert_eq!(usize::from(trace.tx), state.handshake[0]);
     assert_eq!(state.probes, 3);
     assert_eq!(state.listeners, listener_count);
     assert_eq!(
@@ -779,7 +603,8 @@ async fn exercise_round(
             "both retries must reach live sockets"
         );
     }
-    if let Some(port) = expected {
+    if succeeds {
+        let port = BASE;
         assert_eq!(state.targets[0], Some(SocketAddr::from((B, port))));
         if !drop_first_pair {
             assert_eq!(state.handshake[0], 1, "no retry after an immediate reply");
@@ -792,249 +617,42 @@ async fn exercise_round(
             "unmatched attempt must keep its fixed message budget"
         );
     }
-    trace.try_alternate_next()
+    retry
 }
 
 #[tokio::test]
 async fn restricted_wifi_retries_with_interleaved_host_egress() {
-    let run = |alternate, expected| {
-        exercise_round(
-            ListenerPool::PortRestricted,
-            0,
-            Some(B),
-            Mapping::Interleaved,
-            false,
-            expected,
-            alternate,
-        )
-    };
-    let retry = run(false, None).await;
+    let retry = exercise_round(Report::Single, Mapping::Interleaved, false, false, false).await;
     assert!(retry);
-    assert!(!run(retry, Some(BASE)).await);
+    assert!(!exercise_round(Report::Single, Mapping::Interleaved, false, true, retry).await);
 }
 
 #[tokio::test]
-async fn multiple_exits_do_not_force_the_same_wrong_step_every_round() {
-    let run = |alternate, expected| {
-        exercise_round(
-            ListenerPool::NearbyExits,
-            0,
-            Some(B),
-            Mapping::Irregular,
-            false,
-            expected,
-            alternate,
-        )
-    };
-    let retry = run(false, None).await;
+async fn legacy_and_single_address_fallback_on_restricted_wifi() {
+    for (report, mapping) in [
+        (Report::Legacy, Mapping::Preserved),
+        (Report::Single, Mapping::Shifted),
+        (Report::Single, Mapping::Irregular),
+    ] {
+        assert!(!exercise_round(report, mapping, false, true, false).await);
+    }
+}
+
+#[tokio::test]
+async fn accepts_verified_secondary_exit_and_retries_same_target_after_packet_loss() {
+    assert!(!exercise_round(Report::Multiple, Mapping::Irregular, true, true, false).await);
+}
+
+#[tokio::test]
+async fn missing_or_unverified_exits_send_nothing() {
+    for report in [Report::Missing, Report::Unverified] {
+        assert!(!exercise_round(report, Mapping::Preserved, false, false, false).await);
+    }
+}
+
+#[tokio::test]
+async fn two_failed_rounds_do_not_expand_the_retry_budget() {
+    let retry = exercise_round(Report::Single, Mapping::Remapped, false, false, false).await;
     assert!(retry);
-    assert!(!run(retry, Some(BASE + 3)).await);
-}
-
-#[tokio::test]
-async fn two_failed_rounds_cannot_expand_the_retry_budget() {
-    let run = |alternate| {
-        exercise_round(
-            ListenerPool::PortRestricted,
-            0,
-            Some(B),
-            Mapping::Remapped,
-            false,
-            None,
-            alternate,
-        )
-    };
-    let retry = run(false).await;
-    assert!(retry);
-    assert!(!run(retry).await);
-}
-
-#[tokio::test]
-async fn preview_first_mapping_roundtrip() {
-    exercise(1, Some(B), Mapping::Preserved).await;
-}
-
-#[tokio::test]
-async fn preview_unmatched_mapping_stays_bounded() {
-    exercise(1000, Some(B), Mapping::Preserved).await;
-}
-
-#[tokio::test]
-async fn peer_observation_must_be_available_and_match() {
-    exercise(1, None, Mapping::Preserved).await;
-    exercise(1, Some(A), Mapping::Preserved).await;
-}
-
-#[tokio::test]
-async fn mobile_same_socket_and_separate_udp_egress() {
-    exercise(1, Some(B), Mapping::Irregular).await;
-    exercise(4, Some(B), Mapping::Irregular).await;
-}
-
-#[tokio::test]
-async fn mobile_remapped_socket_stays_bounded() {
-    exercise(1, Some(B), Mapping::Remapped).await;
-}
-
-#[tokio::test]
-async fn stable_offset_uses_fresh_socket() {
-    exercise(1, Some(B), Mapping::Shifted).await;
-}
-
-#[tokio::test]
-async fn symmetric_pair_reuses_observed_sockets() {
-    exercise_pair(
-        ListenerPool::Irregular,
-        0,
-        Some(B),
-        Mapping::Irregular,
-        false,
-        Some(28332),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn symmetric_pair_uses_live_listener_when_pool_is_full() {
-    exercise_pair(
-        ListenerPool::Full,
-        0,
-        Some(B),
-        Mapping::Irregular,
-        false,
-        Some(30161),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn symmetric_pair_remapped_listener_cannot_claim_direct() {
-    exercise_pair(
-        ListenerPool::Irregular,
-        71,
-        Some(B),
-        Mapping::Irregular,
-        false,
-        None,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn port_restricted_peer_accepts_the_selected_host_path() {
-    exercise_pair(
-        ListenerPool::PortRestricted,
-        0,
-        Some(B),
-        Mapping::Preserved,
-        false,
-        Some(BASE),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn port_restricted_peer_does_not_mask_a_remapped_client() {
-    exercise_pair(
-        ListenerPool::PortRestricted,
-        0,
-        Some(B),
-        Mapping::Remapped,
-        false,
-        None,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn verified_second_udp_egress_works_even_when_legacy_address_is_wrong() {
-    exercise_pair(
-        ListenerPool::MultipleExits,
-        0,
-        Some(B),
-        Mapping::Irregular,
-        false,
-        Some(28332),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn switching_between_two_known_exits_never_extrapolates_a_stride() {
-    exercise_pair(
-        ListenerPool::BothKnown,
-        0,
-        Some(B),
-        Mapping::Irregular,
-        false,
-        Some(28332),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn only_first_exit_known_cannot_authorize_the_current_listener() {
-    exercise_pair(
-        ListenerPool::OnlyFirstKnown,
-        0,
-        Some(SECOND_EXIT),
-        Mapping::Irregular,
-        false,
-        None,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn unconfirmed_udp_egress_cannot_be_contacted() {
-    exercise_pair(
-        ListenerPool::UnconfirmedExit,
-        0,
-        Some(SECOND_EXIT),
-        Mapping::Irregular,
-        false,
-        None,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn symmetric_different_first_exit_must_not_invalidate_verified_listener() {
-    // The first listener uses a different egress. The selected listener
-    // matches the independent peer observation and can exchange datagrams.
-    exercise_pair(
-        ListenerPool::SplitExit,
-        0,
-        Some(B),
-        Mapping::Irregular,
-        false,
-        Some(28332),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn symmetric_pair_retries_same_target_after_bidirectional_loss() {
-    exercise_pair(
-        ListenerPool::Irregular,
-        0,
-        Some(B),
-        Mapping::Irregular,
-        true,
-        Some(28332),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn symmetric_pair_preserves_consistent_step() {
-    exercise_pair(
-        ListenerPool::Sequential,
-        3,
-        Some(B),
-        Mapping::Irregular,
-        false,
-        Some(BASE + 6),
-    )
-    .await;
+    assert!(!exercise_round(Report::Single, Mapping::Remapped, false, false, retry).await);
 }

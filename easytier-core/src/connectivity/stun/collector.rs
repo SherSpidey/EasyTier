@@ -57,7 +57,9 @@ impl Default for StunServerConfig {
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait StunInfoProvider: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
-    fn chatlink_udp_exits(&self) -> (Vec<Ipv4Addr>, i32) { Default::default() }
+    fn chatlink_udp_exits(&self) -> Vec<Ipv4Addr> {
+        Default::default()
+    }
 
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
@@ -291,7 +293,9 @@ where
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
-                    let Some(_current) = network.current(epoch) else { continue };
+                    let Some(_current) = network.current(epoch) else {
+                        continue;
+                    };
                     *nat_test_time.write().unwrap() = unix_timestamp();
                     let completed_extra_test = result.extra_bind_test.is_some();
                     *udp_nat_test_result.write().unwrap() = Some(result);
@@ -333,7 +337,9 @@ where
 
                 let mut sleep_sec = 10;
                 if let Ok(result) = result {
-                    let Some(_current) = network.current(epoch) else { continue };
+                    let Some(_current) = network.current(epoch) else {
+                        continue;
+                    };
                     *nat_test_time.write().unwrap() = unix_timestamp();
                     let nat_type = result.nat_type();
                     *tcp_nat_test_result.write().unwrap() = Some(result);
@@ -368,7 +374,9 @@ where
                 )
                 .await
                 {
-                    let Some(_current) = network.current(epoch) else { continue };
+                    let Some(_current) = network.current(epoch) else {
+                        continue;
+                    };
                     *public_ipv6.write().unwrap() = Some(ip);
                 }
 
@@ -392,19 +400,26 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
-    fn chatlink_udp_exits(&self) -> (Vec<Ipv4Addr>, i32) {
-        let Ok(guard) = self.udp_nat_test_result.read() else { return Default::default() };
-        let Some(result) = guard.as_ref() else { return Default::default() };
+    fn chatlink_udp_exits(&self) -> Vec<Ipv4Addr> {
+        let Ok(guard) = self.udp_nat_test_result.read() else {
+            return Default::default();
+        };
+        let Some(result) = guard.as_ref() else {
+            return Default::default();
+        };
         // Preserve STUN server preference for older, single-address clients.
-        let exits = super::super::hole_punch::udp::preview::udp_exits(
-            result.stun_resps.iter().filter_map(|r| r.mapped_socket_addr)
-                .chain(result.extra_bind_test.as_ref().and_then(|r| r.mapped_socket_addr)),
-        );
-        let step = super::super::hole_punch::udp::preview::observed_step(
-            result.stun_resps.iter().filter_map(|r| r.mapped_socket_addr),
-            result.extra_bind_test.as_ref().and_then(|r| r.mapped_socket_addr),
-        );
-        (exits, step.unwrap_or_default())
+        super::super::hole_punch::udp::preview::udp_exits(
+            result
+                .stun_resps
+                .iter()
+                .filter_map(|r| r.mapped_socket_addr)
+                .chain(
+                    result
+                        .extra_bind_test
+                        .as_ref()
+                        .and_then(|r| r.mapped_socket_addr),
+                ),
+        )
     }
 
     fn get_stun_info(&self) -> StunInfo {

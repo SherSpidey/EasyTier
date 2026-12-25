@@ -168,7 +168,10 @@ pub fn should_blacklist_signal_error(error: &UdpHolePunchSignalError) -> bool {
 
 #[async_trait]
 pub trait UdpHolePunchSignaling: Send + Sync {
-    async fn preview_address(&self, _dst: crate::config::PeerId) -> Option<(Vec<std::net::Ipv4Addr>, i32)> {
+    async fn preview_address(
+        &self,
+        _dst: crate::config::PeerId,
+    ) -> Option<Vec<std::net::Ipv4Addr>> {
         None
     }
 

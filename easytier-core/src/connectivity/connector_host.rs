@@ -64,7 +64,6 @@ impl HostConnectorEnvironmentSnapshot {
     fn ip_list(&self) -> GetIpListResponse {
         GetIpListResponse {
             chatlink_udp_ipv4: None,
-            chatlink_udp_step: 0,
             chatlink_udp_exits: Vec::new(),
             public_ipv4: self.public_ipv4.map(Into::into),
             interface_ipv4s: self

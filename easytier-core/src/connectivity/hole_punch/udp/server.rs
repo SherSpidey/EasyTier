@@ -299,9 +299,9 @@ where
             .await
             .map_err(Self::anyhow_to_signal_error)?;
         if super::preview::is_preview_exchange(&request) {
-            eprintln!("CL_MESH_1:responder");
             return super::preview::respond(listener, &request, observer)
-                .await.map_err(Self::anyhow_to_signal_error);
+                .await
+                .map_err(Self::anyhow_to_signal_error);
         }
         send_cone_hole_punch_packets(listener, &request, observer)
             .await

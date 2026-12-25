@@ -70,7 +70,9 @@ where
             let preview = policy.disable_sym_hole_punching
                 && candidate.preview
                 && super::preview::eligible(my_nat_type, peer_nat_type, my_peer_id, peer_id);
-            if !preview && !my_nat_type.can_punch_hole_as_client(
+            // An extension can refine an upstream task, never create one
+            // for a peer or NAT pair excluded by the stock policy.
+            if !my_nat_type.can_punch_hole_as_client(
                 peer_nat_type,
                 my_peer_id,
                 peer_id,

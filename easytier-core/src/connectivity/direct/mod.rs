@@ -1069,10 +1069,9 @@ where
             super::hole_punch::udp::preview::workspace(&manager.network_name())
         }) {
             if let Some(provider) = self.stun.as_deref() {
-                let (exits, step) = provider.chatlink_udp_exits();
+                let exits = provider.chatlink_udp_exits();
                 response.chatlink_udp_ipv4 = exits.first().copied().map(Into::into);
                 response.chatlink_udp_exits = exits.into_iter().map(Into::into).collect();
-                response.chatlink_udp_step = step;
             }
         }
         response.listeners = self
